@@ -18,6 +18,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 if not TELEGRAM_TOKEN:
     raise ValueError("TELEGRAM_BOT_TOKEN not set")
 
+# --- Create bot application ---
 bot_app = Application.builder().token(TELEGRAM_TOKEN).build()
 
 # --- Routes ---
@@ -27,16 +28,27 @@ def health():
 
 @app.route('/webhook', methods=['POST'])
 async def webhook():
-    data = request.get_json(force=True)
-    update = Update.de_json(data, bot_app.bot)
-    await bot_app.process_update(update)
-    return "OK", 200
+    """Handle incoming Telegram updates via webhook."""
+    try:
+        data = request.get_json(force=True)
+        update = Update.de_json(data, bot_app.bot)
+        await bot_app.process_update(update)
+        return "OK", 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-# --- Handlers ---
+# --- Bot Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 Web Scraper Bot\n\n"
-        "Send /scrape https://example.com"
+        "🤖 **Web Scraper Bot**\n\n"
+        "Send /scrape followed by a URL\n"
+        "Example: `/scrape https://example.com`\n\n"
+        "I'll return:\n"
+        "• Page title\n"
+        "• Meta description\n"
+        "• First 5 links\n"
+        "• First 3 images\n\n"
+        "⚠️ Large or slow sites may take up to 60 seconds."
     )
 
 async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -48,7 +60,7 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "https://" + url
 
-    await update.message.reply_text(f"🔍 Scraping {url}... (up to 60s)")
+    await update.message.reply_text(f"🔍 Scraping {url}... (this may take up to 60 seconds)")
 
     try:
         async with async_playwright() as p:
@@ -57,14 +69,19 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 args=['--no-sandbox', '--disable-setuid-sandbox']
             )
             page = await browser.new_page()
+
+            # --- 60-second timeout ---
             await page.goto(url, timeout=60000, wait_until='domcontentloaded')
 
+            # --- Extract data ---
             title = await page.title()
-
+            
+            # FIX: query_selector instead of get_attribute to avoid timeout
             desc_el = await page.query_selector('meta[name="description"]')
-            description = "No description"
             if desc_el:
-                description = await desc_el.get_attribute('content') or "No description"
+                description = await desc_el.get_attribute('content') or "No description found"
+            else:
+                description = "No description found"
 
             links = await page.eval_on_selector_all(
                 'a[href]',
@@ -78,10 +95,25 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await browser.close()
 
+            # --- Build response ---
             response = f"📄 **Title:** {title}\n"
-            response += f"📝 **Description:** {description[:200]}\n\n"
-            response += f"🔗 **Links:**\n" + "\n".join(links[:5]) + "\n\n"
-            response += f"🖼️ **Images:**\n" + "\n".join(images[:3])
+            response += f"📝 **Description:** {description[:200]}...\n\n"
+
+            response += f"🔗 **Links ({len(links)} found):**\n"
+            if links:
+                for i, link in enumerate(links, 1):
+                    display_link = link[:80] + "..." if len(link) > 80 else link
+                    response += f"{i}. {display_link}\n"
+            else:
+                response += "No links found\n"
+
+            response += f"\n🖼️ **Images ({len(images)} found):**\n"
+            if images:
+                for i, img in enumerate(images, 1):
+                    display_img = img[:80] + "..." if len(img) > 80 else img
+                    response += f"{i}. {display_img}\n"
+            else:
+                response += "No images found\n"
 
             if len(response) > 4000:
                 response = response[:4000] + "... (truncated)"
@@ -95,16 +127,26 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
 bot_app.add_handler(CommandHandler("start", start))
 bot_app.add_handler(CommandHandler("scrape", scrape))
 
-# --- Main ---
+# --- Main Function ---
 def main():
-    webhook_url = f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}/webhook"
+    # Get the webhook URL from Render's environment
+    hostname = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
+    if not hostname:
+        hostname = 'webscraper-bot-eo90.onrender.com'  # fallback
+    webhook_url = f"https://{hostname}/webhook"
 
-    async def set_webhook():
+    # Initialize and start the bot application
+    async def setup_bot():
+        await bot_app.initialize()
+        await bot_app.start()
         await bot_app.bot.delete_webhook(drop_pending_updates=True)
         await bot_app.bot.set_webhook(url=webhook_url)
-        print(f"Webhook set to: {webhook_url}")
+        print(f"✅ Webhook set to: {webhook_url}")
 
-    asyncio.run(set_webhook())
+    asyncio.run(setup_bot())
+
+    # Start Flask server
+    print(f"🚀 Starting Flask server on port {PORT}...")
     app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
 
 if __name__ == "__main__":
