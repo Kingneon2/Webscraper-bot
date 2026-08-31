@@ -12,34 +12,21 @@ os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_PATH
 
 # --- Flask app ---
 app = Flask(__name__)
-PORT = int(os.environ.get("PORT", 10000))  # Render's default port
+PORT = int(os.environ.get("PORT", 10000))
 
 @app.route('/')
 def health():
     return "Bot is running!", 200
-
-@app.route('/webhook', methods=['POST'])
-async def webhook():
-    """Handle incoming Telegram updates via webhook."""
-    try:
-        data = request.get_json(force=True)
-        update = Update.de_json(data, bot_app.bot)
-        await bot_app.process_update(update)
-        return "OK", 200
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 # --- Telegram setup ---
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 if not TELEGRAM_TOKEN:
     raise ValueError("TELEGRAM_BOT_TOKEN not set")
 
-# --- Create bot application ---
+# --- Create bot application (will add handlers after functions are defined) ---
 bot_app = Application.builder().token(TELEGRAM_TOKEN).build()
-bot_app.add_handler(CommandHandler("start", start))
-bot_app.add_handler(CommandHandler("scrape", scrape))
 
-# --- Bot Handlers ---
+# --- Bot Handlers (defined BEFORE adding them) ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🤖 **Web Scraper Bot**\n\n"
@@ -105,12 +92,24 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text(f"❌ Error: {str(e)[:200]}")
 
+# --- NOW add the handlers (after functions are defined) ---
+bot_app.add_handler(CommandHandler("start", start))
+bot_app.add_handler(CommandHandler("scrape", scrape))
+
+# --- Webhook route ---
+@app.route('/webhook', methods=['POST'])
+async def webhook():
+    try:
+        data = request.get_json(force=True)
+        update = Update.de_json(data, bot_app.bot)
+        await bot_app.process_update(update)
+        return "OK", 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 # --- Main Function ---
 def main():
-    # Set webhook
-    hostname = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
-    if not hostname:
-        hostname = 'webscraper-bot-eo90.onrender.com'  # fallback
+    hostname = os.environ.get('RENDER_EXTERNAL_HOSTNAME', 'webscraper-bot-eo90.onrender.com')
     webhook_url = f"https://{hostname}/webhook"
 
     async def setup_bot():
@@ -122,16 +121,12 @@ def main():
 
     asyncio.run(setup_bot())
 
-    # Start Flask server in a separate thread
     def run_flask():
         app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
 
     flask_thread = threading.Thread(target=run_flask)
     flask_thread.start()
-
     print(f"🚀 Flask server running on port {PORT}")
-
-    # Keep the main thread alive
     flask_thread.join()
 
 if __name__ == "__main__":
