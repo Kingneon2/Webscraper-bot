@@ -1,0 +1,4 @@
+python-telegram-bot==20.6
+playwright==1.40.0
+flask[async]==3.0.0
+nest-asyncio==1.6.0
