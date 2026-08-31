@@ -1,5 +1,6 @@
 import os
 import asyncio
+import threading
 from flask import Flask, request, jsonify
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
@@ -11,17 +12,8 @@ os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_PATH
 
 # --- Flask app ---
 app = Flask(__name__)
-PORT = int(os.environ.get("PORT", 8000))
+PORT = int(os.environ.get("PORT", 10000))  # Render's default port
 
-# --- Telegram setup ---
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-if not TELEGRAM_TOKEN:
-    raise ValueError("TELEGRAM_BOT_TOKEN not set")
-
-# --- Create bot application ---
-bot_app = Application.builder().token(TELEGRAM_TOKEN).build()
-
-# --- Routes ---
 @app.route('/')
 def health():
     return "Bot is running!", 200
@@ -36,6 +28,16 @@ async def webhook():
         return "OK", 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+# --- Telegram setup ---
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+if not TELEGRAM_TOKEN:
+    raise ValueError("TELEGRAM_BOT_TOKEN not set")
+
+# --- Create bot application ---
+bot_app = Application.builder().token(TELEGRAM_TOKEN).build()
+bot_app.add_handler(CommandHandler("start", start))
+bot_app.add_handler(CommandHandler("scrape", scrape))
 
 # --- Bot Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -69,19 +71,14 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 args=['--no-sandbox', '--disable-setuid-sandbox']
             )
             page = await browser.new_page()
-
-            # --- 60-second timeout ---
             await page.goto(url, timeout=60000, wait_until='domcontentloaded')
 
-            # --- Extract data ---
             title = await page.title()
-            
-            # FIX: query_selector instead of get_attribute to avoid timeout
+
             desc_el = await page.query_selector('meta[name="description"]')
+            description = "No description"
             if desc_el:
-                description = await desc_el.get_attribute('content') or "No description found"
-            else:
-                description = "No description found"
+                description = await desc_el.get_attribute('content') or "No description"
 
             links = await page.eval_on_selector_all(
                 'a[href]',
@@ -95,25 +92,10 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await browser.close()
 
-            # --- Build response ---
             response = f"📄 **Title:** {title}\n"
-            response += f"📝 **Description:** {description[:200]}...\n\n"
-
-            response += f"🔗 **Links ({len(links)} found):**\n"
-            if links:
-                for i, link in enumerate(links, 1):
-                    display_link = link[:80] + "..." if len(link) > 80 else link
-                    response += f"{i}. {display_link}\n"
-            else:
-                response += "No links found\n"
-
-            response += f"\n🖼️ **Images ({len(images)} found):**\n"
-            if images:
-                for i, img in enumerate(images, 1):
-                    display_img = img[:80] + "..." if len(img) > 80 else img
-                    response += f"{i}. {display_img}\n"
-            else:
-                response += "No images found\n"
+            response += f"📝 **Description:** {description[:200]}\n\n"
+            response += f"🔗 **Links:**\n" + "\n".join(links[:5]) + "\n\n"
+            response += f"🖼️ **Images:**\n" + "\n".join(images[:3])
 
             if len(response) > 4000:
                 response = response[:4000] + "... (truncated)"
@@ -123,19 +105,14 @@ async def scrape(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text(f"❌ Error: {str(e)[:200]}")
 
-# --- Register handlers ---
-bot_app.add_handler(CommandHandler("start", start))
-bot_app.add_handler(CommandHandler("scrape", scrape))
-
 # --- Main Function ---
 def main():
-    # Get the webhook URL from Render's environment
+    # Set webhook
     hostname = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
     if not hostname:
         hostname = 'webscraper-bot-eo90.onrender.com'  # fallback
     webhook_url = f"https://{hostname}/webhook"
 
-    # Initialize and start the bot application
     async def setup_bot():
         await bot_app.initialize()
         await bot_app.start()
@@ -145,9 +122,17 @@ def main():
 
     asyncio.run(setup_bot())
 
-    # Start Flask server
-    print(f"🚀 Starting Flask server on port {PORT}...")
-    app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
+    # Start Flask server in a separate thread
+    def run_flask():
+        app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
+
+    flask_thread = threading.Thread(target=run_flask)
+    flask_thread.start()
+
+    print(f"🚀 Flask server running on port {PORT}")
+
+    # Keep the main thread alive
+    flask_thread.join()
 
 if __name__ == "__main__":
     main()
